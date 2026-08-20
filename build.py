@@ -151,7 +151,6 @@ RUST_LIBS: list[str] = [str(path) for path in RUST_LIB_PATHS]
 def _set_feature_flags() -> list[str]:
     feature_list = [
         "arrow",
-        "cython-compat",
         "extension-module",
         "ffi",
         "postgres",
@@ -377,7 +376,7 @@ def _copy_rust_dylibs_to_project() -> None:
     # https://pyo3.rs/latest/building-and-distribution#manual-builds
     ext_suffix = sysconfig.get_config_var("EXT_SUFFIX")
     src = Path(CARGO_TARGET_DIR) / f"{RUST_LIB_PFX}nautilus_pyo3.{RUST_DYLIB_EXT}"
-    dst = Path("nautilus_trader/core") / f"nautilus_pyo3{ext_suffix}"
+    dst = Path("nautilus_trader") / f"_libnautilus{ext_suffix}"
     shutil.copyfile(src=src, dst=dst)
 
     print(f"Copied {src} to {dst}")
