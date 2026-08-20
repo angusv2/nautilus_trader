@@ -43,7 +43,7 @@ COPY_TO_SOURCE = os.getenv("COPY_TO_SOURCE", "true").lower() == "true"
 # Force stripping of debug symbols even in non-release builds
 FORCE_STRIP = os.getenv("FORCE_STRIP", "false").lower() == "true"
 # If PyO3 only then don't build C extensions to reduce compilation time
-PYO3_ONLY = os.getenv("PYO3_ONLY", "").lower() != ""
+PYO3_ONLY = True
 # If dry run only print the commands that would be executed
 DRY_RUN = bool(os.getenv("DRY_RUN", ""))
 
