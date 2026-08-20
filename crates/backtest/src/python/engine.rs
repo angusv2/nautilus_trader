@@ -46,7 +46,8 @@ use nautilus_model::{
     },
     enums::{AccountType, BookType, OmsType, OtoTriggerMode},
     identifiers::{
-        AccountId, ActorId, ClientId, ComponentId, ExecAlgorithmId, InstrumentId, TraderId, Venue,
+        AccountId, ActorId, ClientId, ComponentId, ExecAlgorithmId, InstrumentId, StrategyId,
+        TraderId, Venue,
     },
     python::instruments::pyobject_to_instrument_any,
     types::{Currency, Money, Price},
@@ -66,16 +67,55 @@ use nautilus_trading::{
     algorithm::{TwapAlgorithm, TwapAlgorithmConfig},
     python::algorithm::PyExecutionAlgorithm,
 };
-use pyo3::prelude::*;
+use pyo3::{prelude::*, types::PyDict};
 use rust_decimal::Decimal;
 
 use super::node::create_config_instance;
 use crate::{
+    asset_transaction::{SimulationAssetReservation, SimulationAssetReservationState},
     config::{BacktestEngineConfig, SimulatedVenueConfig},
     engine::BacktestEngine,
     modules::{FXRolloverInterestModule, SimulationModuleAny},
     result::BacktestResult,
 };
+
+fn reservation_to_pydict(
+    py: Python<'_>,
+    reservation: &SimulationAssetReservation,
+) -> PyResult<Py<PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("transaction_id", &reservation.transaction_id)?;
+    dict.set_item("account_id", reservation.account_id)?;
+    dict.set_item("strategy_id", reservation.strategy_id)?;
+    dict.set_item(
+        "cash",
+        reservation
+            .cash
+            .iter()
+            .map(|(key, value)| (*key, *value))
+            .collect::<HashMap<_, _>>(),
+    )?;
+    dict.set_item(
+        "positions",
+        reservation
+            .positions
+            .iter()
+            .map(|(key, value)| (*key, *value))
+            .collect::<HashMap<_, _>>(),
+    )?;
+    dict.set_item("ts_created", reservation.ts_created.as_u64())?;
+    dict.set_item("ts_resolved", reservation.ts_resolved.map(|ts| ts.as_u64()))?;
+    dict.set_item(
+        "state",
+        match reservation.state {
+            SimulationAssetReservationState::Pending => "PENDING",
+            SimulationAssetReservationState::Committed => "COMMITTED",
+            SimulationAssetReservationState::Released => "RELEASED",
+        },
+    )?;
+    dict.set_item("reason", reservation.reason.as_deref())?;
+    Ok(dict.unbind())
+}
 
 /// PyO3 wrapper around [`BacktestEngine`].
 ///
@@ -117,6 +157,64 @@ impl PyBacktestEngine {
     fn py_new(config: BacktestEngineConfig) -> PyResult<Self> {
         let engine = BacktestEngine::new(config).map_err(to_pyruntime_err)?;
         Ok(Self(engine))
+    }
+
+    /// Atomically reserves cash and position inputs for a backtest-only asset transaction.
+    #[pyo3(name = "reserve_assets", signature = (transaction_id, account_id, strategy_id, cash, positions))]
+    fn py_reserve_assets(
+        &mut self,
+        py: Python<'_>,
+        transaction_id: String,
+        account_id: AccountId,
+        strategy_id: StrategyId,
+        cash: HashMap<Currency, Decimal>,
+        positions: HashMap<InstrumentId, Decimal>,
+    ) -> PyResult<Py<PyDict>> {
+        let snapshot = self
+            .0
+            .reserve_assets(
+                transaction_id,
+                account_id,
+                strategy_id,
+                cash.into_iter().collect(),
+                positions.into_iter().collect(),
+            )
+            .map_err(to_pyvalue_err)?;
+        reservation_to_pydict(py, &snapshot)
+    }
+
+    /// Commits a pending asset reservation exactly once.
+    #[pyo3(name = "commit_asset_reservation")]
+    fn py_commit_asset_reservation(
+        &mut self,
+        py: Python<'_>,
+        transaction_id: &str,
+        cash_delta: HashMap<Currency, Decimal>,
+        position_deltas: HashMap<InstrumentId, Decimal>,
+        reason: String,
+    ) -> PyResult<Py<PyDict>> {
+        let cash_delta = cash_delta.into_iter().collect();
+        let position_deltas = position_deltas.into_iter().collect();
+        let snapshot = self
+            .0
+            .commit_asset_reservation(transaction_id, &cash_delta, &position_deltas, reason)
+            .map_err(to_pyvalue_err)?;
+        reservation_to_pydict(py, &snapshot)
+    }
+
+    /// Releases all inputs of a pending asset reservation exactly once.
+    #[pyo3(name = "release_asset_reservation")]
+    fn py_release_asset_reservation(
+        &mut self,
+        py: Python<'_>,
+        transaction_id: &str,
+        reason: String,
+    ) -> PyResult<Py<PyDict>> {
+        let snapshot = self
+            .0
+            .release_asset_reservation(transaction_id, reason)
+            .map_err(to_pyvalue_err)?;
+        reservation_to_pydict(py, &snapshot)
     }
 
     /// Adds a simulated exchange with the given parameters to the engine.

@@ -397,6 +397,24 @@ class BacktestEngine:
         sort: bool = True,
     ) -> None: ...
     def __new__(cls, config: BacktestEngineConfig) -> BacktestEngine: ...
+    def reserve_assets(
+        self,
+        transaction_id: str,
+        account_id: model.AccountId,
+        strategy_id: model.StrategyId,
+        cash: typing.Mapping[model.Currency, decimal.Decimal],
+        positions: typing.Mapping[model.InstrumentId, decimal.Decimal],
+    ) -> dict[typing.Any, typing.Any]: ...
+    def commit_asset_reservation(
+        self,
+        transaction_id: str,
+        cash_delta: typing.Mapping[model.Currency, decimal.Decimal],
+        position_deltas: typing.Mapping[model.InstrumentId, decimal.Decimal],
+        reason: str,
+    ) -> dict[typing.Any, typing.Any]: ...
+    def release_asset_reservation(
+        self, transaction_id: str, reason: str
+    ) -> dict[typing.Any, typing.Any]: ...
     def add_venue(
         self,
         venue: model.Venue,

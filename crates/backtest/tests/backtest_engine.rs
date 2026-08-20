@@ -58,7 +58,8 @@ use nautilus_model::{
     },
     events::{OrderEventAny, OrderFilled},
     identifiers::{
-        ActorId, ExecAlgorithmId, InstrumentId, PositionId, StrategyId, Symbol, TradeId, Venue,
+        AccountId, ActorId, ExecAlgorithmId, InstrumentId, PositionId, StrategyId, Symbol, TradeId,
+        Venue,
     },
     instruments::{
         CryptoPerpetual, Equity, Instrument, InstrumentAny, OptionContract,
@@ -1013,6 +1014,234 @@ fn create_engine() -> BacktestEngine {
         .unwrap();
     engine.add_venue(venue_config).unwrap();
     engine
+}
+
+#[rstest]
+fn test_asset_reservation_locks_releases_and_is_idempotent() {
+    let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+    let venue_config = SimulatedVenueConfig::builder()
+        .venue(Venue::from("BINANCE"))
+        .oms_type(OmsType::Netting)
+        .account_type(AccountType::Cash)
+        .book_type(BookType::L1_MBP)
+        .starting_balances(vec![Money::from("10.000000 USDT")])
+        .build()
+        .unwrap();
+    engine.add_venue(venue_config).unwrap();
+    let account_id = AccountId::from("BINANCE-001");
+    let usdt = Currency::from("USDT");
+    let cash: IndexMap<Currency, Decimal> = [(usdt, Decimal::from_str_exact("1.000000").unwrap())]
+        .into_iter()
+        .collect();
+
+    let strategy_id = StrategyId::from("ASSET-STRATEGY");
+    let first = engine
+        .reserve_assets(
+            "reserve-1".to_string(),
+            account_id,
+            strategy_id,
+            cash.clone(),
+            IndexMap::new(),
+        )
+        .unwrap();
+    let repeated = engine
+        .reserve_assets(
+            "reserve-1".to_string(),
+            account_id,
+            strategy_id,
+            cash,
+            IndexMap::new(),
+        )
+        .unwrap();
+    assert_eq!(first, repeated);
+    let account = engine
+        .kernel()
+        .cache
+        .borrow()
+        .account_owned(&account_id)
+        .unwrap();
+    let balance = account.balance(Some(usdt)).unwrap();
+    assert_eq!(balance.total.as_decimal(), Decimal::from(10));
+    assert_eq!(balance.locked.as_decimal(), Decimal::from(1));
+    assert_eq!(balance.free.as_decimal(), Decimal::from(9));
+
+    let released = engine
+        .release_asset_reservation("reserve-1", "canceled".to_string())
+        .unwrap();
+    assert_eq!(
+        released,
+        engine
+            .release_asset_reservation("reserve-1", "ignored".to_string())
+            .unwrap()
+    );
+    let account = engine
+        .kernel()
+        .cache
+        .borrow()
+        .account_owned(&account_id)
+        .unwrap();
+    assert_eq!(
+        account.balance(Some(usdt)).unwrap().free.as_decimal(),
+        Decimal::from(10)
+    );
+}
+
+#[rstest]
+fn test_asset_reservation_insufficient_cash_does_not_mutate_account() {
+    let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+    engine
+        .add_venue(
+            SimulatedVenueConfig::builder()
+                .venue(Venue::from("BINANCE"))
+                .oms_type(OmsType::Netting)
+                .account_type(AccountType::Cash)
+                .book_type(BookType::L1_MBP)
+                .starting_balances(vec![Money::from("10.000000 USDT")])
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+    let account_id = AccountId::from("BINANCE-001");
+    let usdt = Currency::from("USDT");
+    let result = engine.reserve_assets(
+        "too-large".to_string(),
+        account_id,
+        StrategyId::from("ASSET-STRATEGY"),
+        [(usdt, Decimal::from(11))].into_iter().collect(),
+        IndexMap::new(),
+    );
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("insufficient free")
+    );
+    let account = engine
+        .kernel()
+        .cache
+        .borrow()
+        .account_owned(&account_id)
+        .unwrap();
+    assert_eq!(
+        account.balance(Some(usdt)).unwrap().free.as_decimal(),
+        Decimal::from(10)
+    );
+}
+
+#[rstest]
+fn test_asset_commit_is_strategy_owned_conserved_and_atomic(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+) {
+    let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+    engine
+        .add_venue(
+            SimulatedVenueConfig::builder()
+                .venue(Venue::from("BINANCE"))
+                .oms_type(OmsType::Netting)
+                .account_type(AccountType::Margin)
+                .book_type(BookType::L1_MBP)
+                .starting_balances(vec![Money::from("10.000000 USDT")])
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+    engine.add_instrument(&instrument).unwrap();
+    let account_id = AccountId::from("BINANCE-001");
+    let strategy_id = StrategyId::from("BOUND-STRATEGY");
+    let usdt = Currency::from("USDT");
+    engine
+        .reserve_assets(
+            "split".to_string(),
+            account_id,
+            strategy_id,
+            [(usdt, Decimal::ONE)].into_iter().collect(),
+            IndexMap::new(),
+        )
+        .unwrap();
+
+    let invalid = engine.commit_asset_reservation(
+        "split",
+        &[(usdt, -Decimal::ONE)].into_iter().collect(),
+        &[(instrument.id(), Decimal::from(2))].into_iter().collect(),
+        "invalid mint".to_string(),
+    );
+    assert!(
+        invalid
+            .unwrap_err()
+            .to_string()
+            .contains("reserved unit quantity")
+    );
+    let account = engine
+        .kernel()
+        .cache
+        .borrow()
+        .account_owned(&account_id)
+        .unwrap();
+    assert_eq!(
+        account.balance(Some(usdt)).unwrap().total.as_decimal(),
+        Decimal::from(10)
+    );
+    assert_eq!(
+        account.balance(Some(usdt)).unwrap().locked.as_decimal(),
+        Decimal::ONE
+    );
+    assert!(
+        engine
+            .kernel()
+            .cache
+            .borrow()
+            .positions(None, None, None, None, None)
+            .is_empty()
+    );
+
+    engine
+        .commit_asset_reservation(
+            "split",
+            &[(usdt, -Decimal::ONE)].into_iter().collect(),
+            &[(instrument.id(), Decimal::ONE)].into_iter().collect(),
+            "complete set split".to_string(),
+        )
+        .unwrap();
+    let positions = engine
+        .kernel()
+        .cache
+        .borrow()
+        .positions(
+            None,
+            Some(&instrument.id()),
+            Some(&strategy_id),
+            Some(&account_id),
+            None,
+        )
+        .into_iter()
+        .map(|position| position.cloned())
+        .collect::<Vec<_>>();
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0].strategy_id, strategy_id);
+    assert_eq!(positions[0].signed_decimal_qty(), Decimal::ONE);
+    assert_eq!(
+        engine
+            .kernel()
+            .portfolio
+            .borrow()
+            .net_position(&instrument.id()),
+        Decimal::ONE
+    );
+    let account = engine
+        .kernel()
+        .cache
+        .borrow()
+        .account_owned(&account_id)
+        .unwrap();
+    assert_eq!(
+        account.balance(Some(usdt)).unwrap().total.as_decimal(),
+        Decimal::from(9)
+    );
+    assert_eq!(
+        account.balance(Some(usdt)).unwrap().locked.as_decimal(),
+        Decimal::ZERO
+    );
 }
 
 #[rstest]

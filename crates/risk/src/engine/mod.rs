@@ -1043,6 +1043,7 @@ impl RiskEngine {
             );
             return true;
         };
+        let resolved_account_id = account.id();
 
         let is_margin = matches!(account, AccountAny::Margin(_));
         let is_betting = matches!(account, AccountAny::Betting(_));
@@ -1062,7 +1063,7 @@ impl RiskEngine {
 
         // Get net LONG position quantity for this instrument (for position-reducing sell checks),
         // accounting for already submitted (but unfilled) SELL orders to prevent overselling.
-        let (net_long_qty_raw, pending_sell_qty_raw) = {
+        let (net_long_qty_raw, pending_sell_qty_raw, reserved_sell_qty_raw) = {
             let cache = self.cache.borrow();
             let long_qty: QuantityRaw = cache
                 .positions_open(
@@ -1086,11 +1087,14 @@ impl RiskEngine {
                 .iter()
                 .map(|ord| ord.leaves_qty().raw)
                 .sum();
-            (long_qty, pending_sells)
+            let reserved = cache.position_reserved_raw(resolved_account_id, instrument.id());
+            (long_qty, pending_sells, reserved)
         };
 
         // Available quantity is long position minus pending sells
-        let available_long_qty_raw = net_long_qty_raw.saturating_sub(pending_sell_qty_raw);
+        let available_long_qty_raw = net_long_qty_raw
+            .saturating_sub(pending_sell_qty_raw)
+            .saturating_sub(reserved_sell_qty_raw);
 
         if self.config.debug && net_long_qty_raw > 0 {
             log::debug!(

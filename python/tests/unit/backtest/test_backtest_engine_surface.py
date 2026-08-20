@@ -37,6 +37,7 @@ from nautilus_trader.execution import BestPriceFillModel
 from nautilus_trader.execution import OneTickSlippageFillModel
 from nautilus_trader.execution import StaticLatencyModel
 from nautilus_trader.model import AccountType
+from nautilus_trader.model import AccountId
 from nautilus_trader.model import ActorId
 from nautilus_trader.model import AggregationSource
 from nautilus_trader.model import AggressorSide
@@ -92,6 +93,84 @@ from tests.unit.common.actor import TestControllerConfig
 
 USD = Currency.from_str("USD")
 USDT = Currency.from_str("USDT")
+ASSET_STRATEGY = StrategyId("ASSET-STRATEGY")
+
+
+def test_atomic_asset_reservation_split_merge_is_visible_without_fills():
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    yes = TestInstrumentProvider.ethusdt_binance()
+    no = TestInstrumentProvider.btcusdt_binance()
+    account_id = AccountId("BINANCE-001")
+    engine.add_venue(
+        venue=Venue("BINANCE"),
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        starting_balances=[Money.from_str("10.000000 USDT")],
+        base_currency=USDT,
+    )
+    engine.add_instrument(yes)
+    engine.add_instrument(no)
+
+    reserved = engine.reserve_assets(
+        "split-1", account_id, ASSET_STRATEGY, {USDT: Decimal("1.000000")}, {},
+    )
+    balance = engine.cache.account(account_id).balance(USDT)
+    assert reserved["state"] == "PENDING"
+    assert balance.total.as_decimal() == Decimal("10.000000")
+    assert balance.locked.as_decimal() == Decimal("1.000000")
+    assert balance.free.as_decimal() == Decimal("9.000000")
+
+    committed = engine.commit_asset_reservation(
+        "split-1",
+        {USDT: Decimal("-1.000000")},
+        {yes.id: Decimal("1.00000"), no.id: Decimal("1.000000")},
+        "prediction_market_complete_set_split",
+    )
+    assert committed["state"] == "COMMITTED"
+    assert engine.portfolio.net_position(yes.id) == Decimal("1.00000")
+    assert engine.portfolio.net_position(no.id) == Decimal("1.000000")
+    assert engine.generate_orders_report().empty
+    assert engine.generate_fills_report().empty
+
+    engine.reserve_assets(
+        "merge-1",
+        account_id,
+        ASSET_STRATEGY,
+        {},
+        {yes.id: Decimal("1.00000"), no.id: Decimal("1.000000")},
+    )
+    engine.commit_asset_reservation(
+        "merge-1",
+        {USDT: Decimal("1.000000")},
+        {yes.id: Decimal("-1.00000"), no.id: Decimal("-1.000000")},
+        "prediction_market_complete_set_merge",
+    )
+    balance = engine.cache.account(account_id).balance(USDT)
+    assert balance.total.as_decimal() == Decimal("10.000000")
+    assert balance.locked.as_decimal() == Decimal("0.000000")
+    assert engine.portfolio.net_position(yes.id) == Decimal(0)
+    assert engine.portfolio.net_position(no.id) == Decimal(0)
+    engine.dispose()
+
+
+def test_atomic_asset_reservation_validation_and_release_are_idempotent():
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    account_id = AccountId("BINANCE-001")
+    engine.add_venue(
+        venue=Venue("BINANCE"), oms_type=OmsType.NETTING,
+        account_type=AccountType.CASH,
+        starting_balances=[Money.from_str("10.000000 USDT")],
+    )
+    with pytest.raises(ValueError, match="insufficient free"):
+        engine.reserve_assets("too-large", account_id, ASSET_STRATEGY, {USDT: Decimal("11.000000")}, {})
+    assert engine.cache.account(account_id).balance(USDT).free.as_decimal() == Decimal("10.000000")
+
+    first = engine.reserve_assets("release-1", account_id, ASSET_STRATEGY, {USDT: Decimal("1.000000")}, {})
+    assert engine.reserve_assets("release-1", account_id, ASSET_STRATEGY, {USDT: Decimal("1.000000")}, {}) == first
+    released = engine.release_asset_reservation("release-1", "canceled")
+    assert engine.release_asset_reservation("release-1", "ignored") == released
+    assert engine.cache.account(account_id).balance(USDT).free.as_decimal() == Decimal("10.000000")
+    engine.dispose()
 
 
 def test_native_grid_market_maker_requotes_from_python_surface():

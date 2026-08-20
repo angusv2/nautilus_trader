@@ -15,6 +15,8 @@
 
 //! The core `BacktestEngine` for backtesting on historical data.
 
+mod asset_transactions;
+
 use std::{
     any::Any,
     cell::RefCell,
@@ -69,6 +71,7 @@ use nautilus_trading::{
 
 use crate::{
     accumulator::TimeEventAccumulator,
+    asset_transaction::SimulationAssetReservation,
     config::{BacktestEngineConfig, SimulatedVenueConfig},
     data_client::BacktestDataClient,
     data_iterator::BacktestDataIterator,
@@ -118,6 +121,7 @@ pub struct BacktestEngine {
     backtest_start: Option<UnixNanos>,
     backtest_end: Option<UnixNanos>,
     funding_error: Option<String>,
+    asset_reservations: IndexMap<String, SimulationAssetReservation>,
 }
 
 impl Debug for BacktestEngine {
@@ -185,6 +189,7 @@ impl BacktestEngine {
             backtest_start: None,
             backtest_end: None,
             funding_error: None,
+            asset_reservations: IndexMap::new(),
         })
     }
 
@@ -1026,6 +1031,7 @@ impl BacktestEngine {
         self.backtest_start = None;
         self.backtest_end = None;
         self.funding_error = None;
+        self.asset_reservations.clear();
         self.iteration = 0;
         self.force_stop = false;
         self.last_ns = UnixNanos::default();

@@ -118,6 +118,76 @@ pub struct PositionFillVoid {
 }
 
 impl Position {
+    /// Creates a position whose initial state is an out-of-band asset adjustment.
+    ///
+    /// Unlike [`Position::new`], this constructor does not fabricate an order or fill. It is
+    /// intended for atomic simulation transactions such as exchange-native asset conversions.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the adjustment has no quantity change or it cannot be represented as `f64`.
+    #[must_use]
+    pub fn from_asset_adjustment(instrument: &InstrumentAny, adjustment: PositionAdjusted) -> Self {
+        let quantity_change = adjustment
+            .quantity_change
+            .expect("asset adjustment requires a quantity change");
+        let signed_qty = quantity_change
+            .to_f64()
+            .expect("asset adjustment quantity cannot be represented as f64");
+        let quantity = Quantity::new(signed_qty.abs(), instrument.size_precision());
+        let side = if signed_qty > 0.0 {
+            PositionSide::Long
+        } else {
+            PositionSide::Short
+        };
+        let entry = if signed_qty > 0.0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+
+        Self {
+            events: Vec::new(),
+            adjustments: vec![adjustment],
+            replay_events: vec![PositionReplayEvent::Adjusted(adjustment)],
+            fill_voids: Vec::new(),
+            trade_ids: AHashSet::new(),
+            buy_qty: Quantity::zero(instrument.size_precision()),
+            sell_qty: Quantity::zero(instrument.size_precision()),
+            commissions: IndexMap::new(),
+            trader_id: adjustment.trader_id,
+            strategy_id: adjustment.strategy_id,
+            instrument_id: adjustment.instrument_id,
+            id: adjustment.position_id,
+            account_id: adjustment.account_id,
+            opening_order_id: ClientOrderId::external(),
+            closing_order_id: None,
+            entry,
+            side,
+            signed_qty,
+            quantity,
+            peak_qty: quantity,
+            price_precision: instrument.price_precision(),
+            size_precision: instrument.size_precision(),
+            multiplier: instrument.multiplier(),
+            is_inverse: instrument.is_inverse(),
+            is_currency_pair: matches!(instrument, InstrumentAny::CurrencyPair(_)),
+            instrument_class: instrument.instrument_class(),
+            base_currency: instrument.base_currency(),
+            quote_currency: instrument.quote_currency(),
+            settlement_currency: instrument.cost_currency(),
+            ts_init: adjustment.ts_init,
+            ts_opened: adjustment.ts_event,
+            ts_last: adjustment.ts_event,
+            ts_closed: None,
+            duration_ns: 0,
+            avg_px_open: 0.0,
+            avg_px_close: None,
+            realized_return: 0.0,
+            realized_pnl: None,
+        }
+    }
+
     /// Creates a new [`Position`] instance.
     ///
     /// # Panics

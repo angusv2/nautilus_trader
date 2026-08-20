@@ -3168,6 +3168,25 @@ impl OrderMatchingEngine {
 
             let position = self.position_for_order_in_cache(&cache_borrow, order);
 
+            if order.is_sell() {
+                let held_raw = position
+                    .as_ref()
+                    .filter(|position| position.is_long())
+                    .map_or(0, |position| position.quantity.raw);
+                let reserved_raw =
+                    cache_borrow.position_reserved_raw(account_id, self.instrument.id());
+                if reserved_raw > 0 && order.quantity().raw > held_raw.saturating_sub(reserved_raw)
+                {
+                    break 'validate Some(
+                        format!(
+                            "Sell order {} exceeds unreserved position quantity",
+                            order.client_order_id()
+                        )
+                        .into(),
+                    );
+                }
+            }
+
             // Check not shorting an equity without a MARGIN account
             if order.order_side() == OrderSide::Sell
                 && self.account_type != AccountType::Margin
@@ -6713,21 +6732,26 @@ mod tests {
         },
         enums::{
             AccountType, AggressorSide, BookAction, BookType, LiquiditySide, OmsType, OrderSide,
-            OrderType, RecordFlag, TimeInForce, TrailingOffsetType, TriggerType,
+            OrderType, PositionAdjustmentType, RecordFlag, TimeInForce, TrailingOffsetType,
+            TriggerType,
         },
-        events::OrderEventAny,
-        identifiers::{AccountId, ClientOrderId, TradeId, VenueOrderId},
+        events::{OrderEventAny, PositionAdjusted},
+        identifiers::{
+            AccountId, ClientOrderId, PositionId, StrategyId, TradeId, TraderId, VenueOrderId,
+        },
         instruments::{
             Instrument, InstrumentAny,
             stubs::{crypto_option_btc_deribit, crypto_perpetual_ethusdt, futures_contract_es},
         },
         orderbook::OrderBook,
         orders::{Order, OrderAny, OrderTestBuilder, stubs::TestOrderEventStubs},
+        position::Position,
         types::{Money, Price, Quantity, fixed::FIXED_PRECISION, quantity::QuantityRaw},
     };
     use proptest::prelude::*;
     use rstest::rstest;
     use rust_decimal::Decimal;
+    use ustr::Ustr;
 
     use super::{BarTickSizes, OrderMatchingEngine, PostMatchOrderAction, post_match_order_action};
     use crate::{
@@ -6884,6 +6908,69 @@ mod tests {
             .client_order_id(ClientOrderId::from("POST-MATCH-TRAIL"))
             .submit(true)
             .build()
+    }
+
+    #[rstest]
+    fn test_cash_sell_rejects_quantity_reserved_in_shared_cache() {
+        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+        let account_id = AccountId::from("SIM-001");
+        let strategy_id = StrategyId::from("ASSET-STRATEGY");
+        let adjustment = PositionAdjusted::new(
+            TraderId::from("TRADER-001"),
+            strategy_id,
+            instrument.id(),
+            PositionId::from("P-RESERVED"),
+            account_id,
+            PositionAdjustmentType::Funding,
+            Some(Decimal::ONE),
+            None,
+            Some(Ustr::from("test reservation")),
+            nautilus_core::UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+        );
+        let position = Position::from_asset_adjustment(&instrument, adjustment);
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        cache
+            .borrow_mut()
+            .add_position(&position, OmsType::Netting)
+            .unwrap();
+        cache.borrow_mut().set_position_reserved_raw(
+            account_id,
+            instrument.id(),
+            Quantity::from("1.000").raw,
+        );
+        let mut engine = OrderMatchingEngine::new(
+            instrument.clone(),
+            1,
+            FillModelHandle::default(),
+            FeeModelAny::default().into(),
+            BookType::L1_MBP,
+            OmsType::Netting,
+            AccountType::Cash,
+            Rc::new(RefCell::new(TestClock::new())),
+            cache,
+            Default::default(),
+        );
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let events_handler = Rc::clone(&events);
+        engine.set_event_handler(Rc::new(move |event| {
+            events_handler.borrow_mut().push(event);
+        }));
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .strategy_id(strategy_id)
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from("1.000"))
+            .price(Price::from("1500.00"))
+            .build();
+
+        engine.process_order(&mut order, account_id);
+
+        assert!(
+            matches!(events.borrow().as_slice(), [OrderEventAny::Rejected(event)]
+            if event.reason.contains("exceeds unreserved position"))
+        );
     }
 
     #[rstest]
