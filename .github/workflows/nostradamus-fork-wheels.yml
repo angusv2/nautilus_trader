@@ -30,8 +30,8 @@ jobs:
         run: uv build --no-config --wheel --python ${{ matrix.python-version }} --out-dir dist
       - name: Smoke wheel in fresh environment
         run: |
-          uv venv --python ${{ matrix.python-version }} /tmp/smoke
-          uv pip install --python /tmp/smoke/bin/python dist/*.whl
+          uv venv --no-config --python ${{ matrix.python-version }} /tmp/smoke
+          uv pip install --no-config --python /tmp/smoke/bin/python dist/*.whl
           /tmp/smoke/bin/python - <<'PY'
           import nautilus_trader
           from nautilus_trader.backtest import BacktestEngine
