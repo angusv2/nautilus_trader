@@ -32,6 +32,7 @@ jobs:
         run: |
           uv venv --no-config --python ${{ matrix.python-version }} /tmp/smoke
           uv pip install --no-config --python /tmp/smoke/bin/python dist/*.whl
+          cd /tmp
           /tmp/smoke/bin/python - <<'PY'
           import nautilus_trader
           from nautilus_trader.backtest import BacktestEngine
