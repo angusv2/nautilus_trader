@@ -17,6 +17,8 @@
 
 mod asset_transactions;
 
+pub use asset_transactions::AssetTransactionService;
+
 use std::{
     any::Any,
     cell::RefCell,
@@ -121,7 +123,7 @@ pub struct BacktestEngine {
     backtest_start: Option<UnixNanos>,
     backtest_end: Option<UnixNanos>,
     funding_error: Option<String>,
-    asset_reservations: IndexMap<String, SimulationAssetReservation>,
+    asset_reservations: Rc<RefCell<IndexMap<String, SimulationAssetReservation>>>,
 }
 
 impl Debug for BacktestEngine {
@@ -189,7 +191,7 @@ impl BacktestEngine {
             backtest_start: None,
             backtest_end: None,
             funding_error: None,
-            asset_reservations: IndexMap::new(),
+            asset_reservations: Rc::new(RefCell::new(IndexMap::new())),
         })
     }
 
@@ -1031,7 +1033,7 @@ impl BacktestEngine {
         self.backtest_start = None;
         self.backtest_end = None;
         self.funding_error = None;
-        self.asset_reservations.clear();
+        self.asset_reservations.borrow_mut().clear();
         self.iteration = 0;
         self.force_stop = false;
         self.last_ns = UnixNanos::default();

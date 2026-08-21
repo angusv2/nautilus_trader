@@ -74,7 +74,7 @@ use super::node::create_config_instance;
 use crate::{
     asset_transaction::{SimulationAssetReservation, SimulationAssetReservationState},
     config::{BacktestEngineConfig, SimulatedVenueConfig},
-    engine::BacktestEngine,
+    engine::{AssetTransactionService, BacktestEngine},
     modules::{FXRolloverInterestModule, SimulationModuleAny},
     result::BacktestResult,
 };
@@ -117,6 +117,78 @@ fn reservation_to_pydict(
     Ok(dict.unbind())
 }
 
+/// PyO3 wrapper around a callback-safe [`AssetTransactionService`].
+#[pyo3::pyclass(
+    module = "nautilus_trader.core.nautilus_pyo3.backtest",
+    name = "BacktestAssetTransactionService",
+    unsendable
+)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.backtest")]
+#[derive(Debug)]
+pub struct PyBacktestAssetTransactionService(AssetTransactionService);
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyBacktestAssetTransactionService {
+    /// Atomically reserves cash and position inputs.
+    #[pyo3(name = "reserve_assets", signature = (transaction_id, account_id, strategy_id, cash, positions))]
+    fn py_reserve_assets(
+        &mut self,
+        py: Python<'_>,
+        transaction_id: String,
+        account_id: AccountId,
+        strategy_id: StrategyId,
+        cash: HashMap<Currency, Decimal>,
+        positions: HashMap<InstrumentId, Decimal>,
+    ) -> PyResult<Py<PyDict>> {
+        let snapshot = self
+            .0
+            .reserve_assets(
+                transaction_id,
+                account_id,
+                strategy_id,
+                cash.into_iter().collect(),
+                positions.into_iter().collect(),
+            )
+            .map_err(to_pyvalue_err)?;
+        reservation_to_pydict(py, &snapshot)
+    }
+
+    /// Commits a pending reservation atomically.
+    #[pyo3(name = "commit_asset_reservation")]
+    fn py_commit_asset_reservation(
+        &mut self,
+        py: Python<'_>,
+        transaction_id: &str,
+        cash_delta: HashMap<Currency, Decimal>,
+        position_deltas: HashMap<InstrumentId, Decimal>,
+        reason: String,
+    ) -> PyResult<Py<PyDict>> {
+        let cash_delta = cash_delta.into_iter().collect();
+        let position_deltas = position_deltas.into_iter().collect();
+        let snapshot = self
+            .0
+            .commit_asset_reservation(transaction_id, &cash_delta, &position_deltas, reason)
+            .map_err(to_pyvalue_err)?;
+        reservation_to_pydict(py, &snapshot)
+    }
+
+    /// Releases all inputs of a pending reservation.
+    #[pyo3(name = "release_asset_reservation")]
+    fn py_release_asset_reservation(
+        &mut self,
+        py: Python<'_>,
+        transaction_id: &str,
+        reason: String,
+    ) -> PyResult<Py<PyDict>> {
+        let snapshot = self
+            .0
+            .release_asset_reservation(transaction_id, reason)
+            .map_err(to_pyvalue_err)?;
+        reservation_to_pydict(py, &snapshot)
+    }
+}
+
 /// PyO3 wrapper around [`BacktestEngine`].
 ///
 /// Exposes the backtest engine to Python as `BacktestEngine`.
@@ -157,6 +229,12 @@ impl PyBacktestEngine {
     fn py_new(config: BacktestEngineConfig) -> PyResult<Self> {
         let engine = BacktestEngine::new(config).map_err(to_pyruntime_err)?;
         Ok(Self(engine))
+    }
+
+    /// Returns a separate callback-safe atomic asset transaction handle.
+    #[getter]
+    fn asset_transactions(&self) -> PyBacktestAssetTransactionService {
+        PyBacktestAssetTransactionService(self.0.asset_transaction_service())
     }
 
     /// Atomically reserves cash and position inputs for a backtest-only asset transaction.

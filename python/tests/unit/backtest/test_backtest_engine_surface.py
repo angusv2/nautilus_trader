@@ -30,6 +30,7 @@ from strategies.backtest_surface import RoutedOrderProbeConfig
 from strategies.backtest_surface import StreamingWhipsaw
 from strategies.backtest_surface import StreamingWhipsawConfig
 
+from nautilus_trader.backtest import BacktestAssetTransactionService
 from nautilus_trader.backtest import BacktestEngine
 from nautilus_trader.backtest import BacktestEngineConfig
 from nautilus_trader.common import ImportableActorConfig
@@ -81,6 +82,8 @@ from nautilus_trader.trading import GridMarketMakerConfig
 from nautilus_trader.trading import ImportableControllerConfig
 from nautilus_trader.trading import ImportableExecAlgorithmConfig
 from nautilus_trader.trading import ImportableStrategyConfig
+from nautilus_trader.trading import Strategy
+from nautilus_trader.trading import StrategyConfig
 from tests.providers import TestInstrumentProvider
 from tests.unit.common.actor import ActorLifecycleController
 from tests.unit.common.actor import ControllerCreatedActor
@@ -94,6 +97,47 @@ from tests.unit.common.actor import TestControllerConfig
 USD = Currency.from_str("USD")
 USDT = Currency.from_str("USDT")
 ASSET_STRATEGY = StrategyId("ASSET-STRATEGY")
+
+
+class AssetTransactionCallbackProbe(Strategy):
+    asset_transactions: BacktestAssetTransactionService
+    account_id: AccountId
+
+    def __init__(self):
+        super().__init__(StrategyConfig(strategy_id=StrategyId("ASSET-CALLBACK")))
+        self.reserved = None
+
+    def on_start(self):
+        self.reserved = self.asset_transactions.reserve_assets(
+            "callback-reservation",
+            self.account_id,
+            ASSET_STRATEGY,
+            {USDT: Decimal("1.000000")},
+            {},
+        )
+
+
+def test_asset_transaction_service_is_callback_safe():
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    account_id = AccountId("BINANCE-001")
+    engine.add_venue(
+        venue=Venue("BINANCE"),
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.CASH,
+        starting_balances=[Money.from_str("10.000000 USDT")],
+    )
+    probe = AssetTransactionCallbackProbe()
+    probe.asset_transactions = engine.asset_transactions
+    probe.account_id = account_id
+    engine.add_strategy(probe)
+    engine.run(start=0, end=0)
+    assert probe.reserved["state"] == "PENDING"
+    balance = engine.cache.account(account_id).balance(USDT)
+    assert balance.locked.as_decimal() == Decimal("1.000000")
+    probe.asset_transactions.release_asset_reservation(
+        "callback-reservation", "test cleanup",
+    )
+    engine.dispose()
 
 
 def test_atomic_asset_reservation_split_merge_is_visible_without_fills():
@@ -150,6 +194,37 @@ def test_atomic_asset_reservation_split_merge_is_visible_without_fills():
     assert balance.locked.as_decimal() == Decimal("0.000000")
     assert engine.portfolio.net_position(yes.id) == Decimal(0)
     assert engine.portfolio.net_position(no.id) == Decimal(0)
+    engine.dispose()
+
+
+def test_asset_transaction_service_commits_reserved_input_plus_free_cost():
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    yes = TestInstrumentProvider.ethusdt_binance()
+    no = TestInstrumentProvider.btcusdt_binance()
+    account_id = AccountId("BINANCE-001")
+    engine.add_venue(
+        venue=Venue("BINANCE"),
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        starting_balances=[Money.from_str("10.000000 USDT")],
+        base_currency=USDT,
+    )
+    engine.add_instrument(yes)
+    engine.add_instrument(no)
+    service = engine.asset_transactions
+    service.reserve_assets(
+        "costed-split", account_id, ASSET_STRATEGY, {USDT: Decimal("1.000000")}, {},
+    )
+    committed = service.commit_asset_reservation(
+        "costed-split",
+        {USDT: Decimal("-2.000000")},
+        {yes.id: Decimal("1.00000"), no.id: Decimal("1.000000")},
+        "prediction_market_complete_set_split_with_cost",
+    )
+    assert committed["state"] == "COMMITTED"
+    balance = engine.cache.account(account_id).balance(USDT)
+    assert balance.total.as_decimal() == Decimal("8.000000")
+    assert balance.locked.as_decimal() == Decimal("0.000000")
     engine.dispose()
 
 

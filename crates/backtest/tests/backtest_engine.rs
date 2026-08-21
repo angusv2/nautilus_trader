@@ -1245,6 +1245,65 @@ fn test_asset_commit_is_strategy_owned_conserved_and_atomic(
 }
 
 #[rstest]
+fn test_callback_safe_service_commits_reserved_input_plus_free_cost(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+) {
+    let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+    engine
+        .add_venue(
+            SimulatedVenueConfig::builder()
+                .venue(Venue::from("BINANCE"))
+                .oms_type(OmsType::Netting)
+                .account_type(AccountType::Margin)
+                .book_type(BookType::L1_MBP)
+                .starting_balances(vec![Money::from("10.000000 USDT")])
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+    engine.add_instrument(&instrument).unwrap();
+    let account_id = AccountId::from("BINANCE-001");
+    let strategy_id = StrategyId::from("BOUND-STRATEGY");
+    let usdt = Currency::from("USDT");
+    let mut service = engine.asset_transaction_service();
+    service
+        .reserve_assets(
+            "costed-split".to_string(),
+            account_id,
+            strategy_id,
+            [(usdt, Decimal::ONE)].into_iter().collect(),
+            IndexMap::new(),
+        )
+        .unwrap();
+    service
+        .commit_asset_reservation(
+            "costed-split",
+            &[(usdt, -Decimal::from(2))].into_iter().collect(),
+            &[(instrument.id(), Decimal::ONE)].into_iter().collect(),
+            "complete set split with cost".to_string(),
+        )
+        .unwrap();
+    let account = engine
+        .kernel()
+        .cache
+        .borrow()
+        .account_owned(&account_id)
+        .unwrap();
+    let balance = account.balance(Some(usdt)).unwrap();
+    assert_eq!(balance.total.as_decimal(), Decimal::from(8));
+    assert_eq!(balance.locked.as_decimal(), Decimal::ZERO);
+    assert_eq!(
+        engine
+            .kernel()
+            .portfolio
+            .borrow()
+            .net_position(&instrument.id()),
+        Decimal::ONE
+    );
+}
+
+#[rstest]
 fn test_add_custom_data_bypasses_market_setup_and_replays_in_order(
     crypto_perpetual_ethusdt: CryptoPerpetual,
 ) {

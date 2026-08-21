@@ -81,6 +81,7 @@ ffi = [
   "nautilus-persistence/ffi",
 ]
 high-precision = [
+  "nautilus-backtest/high-precision",
   "nautilus-model/high-precision",
   "nautilus-serialization/high-precision",
   "nautilus-testkit/high-precision",

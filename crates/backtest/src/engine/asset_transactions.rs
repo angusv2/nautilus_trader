@@ -3,24 +3,62 @@
 //  https://nautechsystems.io
 // -------------------------------------------------------------------------------------------------
 
+use std::{cell::RefCell, fmt::Debug, rc::Rc};
+
 use indexmap::IndexMap;
 use nautilus_common::msgbus::{self, switchboard};
+use nautilus_common::{cache::Cache, clock::Clock};
 use nautilus_core::UUID4;
 use nautilus_model::{
     enums::{OmsType, PositionAdjustmentType},
     events::{PositionAdjusted, PositionEvent},
-    identifiers::{AccountId, InstrumentId, PositionId, StrategyId},
+    identifiers::{AccountId, InstrumentId, PositionId, StrategyId, TraderId, Venue},
     instruments::Instrument,
     position::Position,
     types::{AccountBalance, Currency, Quantity},
 };
+use nautilus_portfolio::portfolio::Portfolio;
 use rust_decimal::Decimal;
 use ustr::Ustr;
 
 use super::BacktestEngine;
-use crate::asset_transaction::{SimulationAssetReservation, SimulationAssetReservationState};
+use crate::{
+    asset_transaction::{SimulationAssetReservation, SimulationAssetReservationState},
+    exchange::SimulatedExchange,
+};
 
-impl BacktestEngine {
+/// Callback-safe handle to one running backtest engine's atomic asset transaction state.
+#[derive(Clone)]
+pub struct AssetTransactionService {
+    trader_id: TraderId,
+    cache: Rc<RefCell<Cache>>,
+    clock: Rc<RefCell<dyn Clock>>,
+    portfolio: Rc<RefCell<Portfolio>>,
+    venues: IndexMap<Venue, Rc<RefCell<SimulatedExchange>>>,
+    asset_reservations: Rc<RefCell<IndexMap<String, SimulationAssetReservation>>>,
+}
+
+impl Debug for AssetTransactionService {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct(stringify!(AssetTransactionService))
+            .field("trader_id", &self.trader_id)
+            .field("venue_count", &self.venues.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AssetTransactionService {
+    fn from_engine(engine: &BacktestEngine) -> Self {
+        Self {
+            trader_id: engine.trader_id(),
+            cache: engine.kernel.cache.clone(),
+            clock: engine.kernel.clock.clone(),
+            portfolio: engine.kernel.portfolio.clone(),
+            venues: engine.venues.clone(),
+            asset_reservations: engine.asset_reservations.clone(),
+        }
+    }
     /// Reserves cash and long-position inputs atomically for a simulation transaction.
     ///
     /// # Errors
@@ -38,13 +76,18 @@ impl BacktestEngine {
         cash: IndexMap<Currency, Decimal>,
         positions: IndexMap<InstrumentId, Decimal>,
     ) -> anyhow::Result<SimulationAssetReservation> {
-        if let Some(existing) = self.asset_reservations.get(&transaction_id) {
+        if let Some(existing) = self
+            .asset_reservations
+            .borrow()
+            .get(&transaction_id)
+            .cloned()
+        {
             if existing.account_id == account_id
                 && existing.strategy_id == strategy_id
                 && existing.cash == cash
                 && existing.positions == positions
             {
-                return Ok(existing.clone());
+                return Ok(existing);
             }
             anyhow::bail!("transaction_id {transaction_id} was already used with different assets");
         }
@@ -66,11 +109,11 @@ impl BacktestEngine {
             .venues
             .get(&venue)
             .ok_or_else(|| anyhow::anyhow!("no simulated venue for account {account_id}"))?;
-        if self.kernel.cache.borrow().account(&account_id).is_none() {
+        if self.cache.borrow().account(&account_id).is_none() {
             exchange.borrow_mut().initialize_account();
         }
         {
-            let cache = self.kernel.cache.borrow();
+            let cache = self.cache.borrow();
             let account = cache
                 .account(&account_id)
                 .ok_or_else(|| anyhow::anyhow!("account {account_id} not found"))?;
@@ -132,7 +175,7 @@ impl BacktestEngine {
                 }
             }
         }
-        let ts_created = self.kernel.clock.borrow().timestamp_ns();
+        let ts_created = self.clock.borrow().timestamp_ns();
         exchange.borrow_mut().apply_asset_balance_deltas(
             account_id,
             &IndexMap::new(),
@@ -140,7 +183,7 @@ impl BacktestEngine {
             ts_created,
         )?;
         {
-            let mut cache = self.kernel.cache.borrow_mut();
+            let mut cache = self.cache.borrow_mut();
             for (instrument_id, amount) in &positions {
                 let precision = cache
                     .instrument(instrument_id)
@@ -170,6 +213,7 @@ impl BacktestEngine {
             reason: None,
         };
         self.asset_reservations
+            .borrow_mut()
             .insert(transaction_id, reservation.clone());
         Ok(reservation)
     }
@@ -190,13 +234,14 @@ impl BacktestEngine {
     ) -> anyhow::Result<SimulationAssetReservation> {
         let reservation = self
             .asset_reservations
+            .borrow()
             .get(transaction_id)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("unknown asset reservation {transaction_id}"))?;
         if reservation.state != SimulationAssetReservationState::Pending {
             return Ok(reservation);
         }
-        let ts = self.kernel.clock.borrow().timestamp_ns();
+        let ts = self.clock.borrow().timestamp_ns();
         let unlocks = reservation
             .cash
             .iter()
@@ -208,8 +253,8 @@ impl BacktestEngine {
             .borrow_mut()
             .apply_asset_balance_deltas(reservation.account_id, &IndexMap::new(), &unlocks, ts)?;
         self.clear_position_reservations(&reservation);
-        let stored = self
-            .asset_reservations
+        let mut reservations = self.asset_reservations.borrow_mut();
+        let stored = reservations
             .get_mut(transaction_id)
             .expect("reservation exists");
         stored.state = SimulationAssetReservationState::Released;
@@ -236,6 +281,7 @@ impl BacktestEngine {
     ) -> anyhow::Result<SimulationAssetReservation> {
         let reservation = self
             .asset_reservations
+            .borrow()
             .get(transaction_id)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("unknown asset reservation {transaction_id}"))?;
@@ -244,10 +290,10 @@ impl BacktestEngine {
         }
         Self::validate_commit_deltas(&reservation, cash_deltas, position_deltas)?;
         self.validate_committed_balances(&reservation, cash_deltas)?;
-        let ts = self.kernel.clock.borrow().timestamp_ns();
+        let ts = self.clock.borrow().timestamp_ns();
         let mut changes = Vec::with_capacity(position_deltas.len());
         {
-            let cache = self.kernel.cache.borrow();
+            let cache = self.cache.borrow();
             for (instrument_id, delta) in position_deltas {
                 let instrument = cache
                     .instrument(instrument_id)
@@ -278,7 +324,7 @@ impl BacktestEngine {
                     continue;
                 }
                 let adjustment = PositionAdjusted::new(
-                    self.trader_id(),
+                    self.trader_id,
                     reservation.strategy_id,
                     *instrument_id,
                     existing.as_ref().map_or_else(
@@ -309,25 +355,23 @@ impl BacktestEngine {
 
         // Backtests never attach durable cache storage. With model validation complete, cache
         // position writes below have no fallible I/O; cash is applied only after they succeed.
-        if self.kernel.cache.borrow().has_backing() {
+        if self.cache.borrow().has_backing() {
             anyhow::bail!("asset transactions require a transient backtest cache");
         }
         for (position, event) in &changes {
-            let exists = self.kernel.cache.borrow().position_exists(&position.id);
+            let exists = self.cache.borrow().position_exists(&position.id);
             if exists {
-                self.kernel
-                    .cache
+                self.cache
                     .borrow_mut()
                     .update_position(position)
                     .expect("validated transient cache update is infallible");
             } else {
-                self.kernel
-                    .cache
+                self.cache
                     .borrow_mut()
                     .add_position(position, OmsType::Netting)
                     .expect("validated transient cache insert is infallible");
             }
-            self.kernel.portfolio.borrow_mut().update_position(event);
+            self.portfolio.borrow_mut().update_position(event);
         }
         let unlocks = reservation
             .cash
@@ -341,14 +385,16 @@ impl BacktestEngine {
             .apply_asset_balance_deltas(reservation.account_id, cash_deltas, &unlocks, ts)
             .expect("account delta was fully validated before cache mutation");
         self.clear_position_reservations(&reservation);
-        let stored = self
-            .asset_reservations
-            .get_mut(transaction_id)
-            .expect("reservation exists");
-        stored.state = SimulationAssetReservationState::Committed;
-        stored.ts_resolved = Some(ts);
-        stored.reason = Some(reason);
-        let snapshot = stored.clone();
+        let snapshot = {
+            let mut reservations = self.asset_reservations.borrow_mut();
+            let stored = reservations
+                .get_mut(transaction_id)
+                .expect("reservation exists");
+            stored.state = SimulationAssetReservationState::Committed;
+            stored.ts_resolved = Some(ts);
+            stored.reason = Some(reason);
+            stored.clone()
+        };
         for (_, event) in changes {
             let topic = switchboard::get_event_position_topic(reservation.strategy_id);
             msgbus::publish_position_event(topic, &event);
@@ -357,7 +403,7 @@ impl BacktestEngine {
     }
 
     fn clear_position_reservations(&self, reservation: &SimulationAssetReservation) {
-        let mut cache = self.kernel.cache.borrow_mut();
+        let mut cache = self.cache.borrow_mut();
         for (instrument_id, amount) in &reservation.positions {
             let quantity = Quantity::from_decimal(*amount).expect("reserved quantity validated");
             let reserved = cache.position_reserved_raw(reservation.account_id, *instrument_id);
@@ -392,8 +438,13 @@ impl BacktestEngine {
             anyhow::bail!("all reserved asset amounts must have the same unit quantity");
         }
         for (currency, amount) in &reservation.cash {
-            if cash_deltas.get(currency) != Some(&-*amount) {
-                anyhow::bail!("reserved {currency} must be consumed exactly");
+            let delta = cash_deltas
+                .get(currency)
+                .ok_or_else(|| anyhow::anyhow!("reserved {currency} must be consumed"))?;
+            if *delta > -*amount {
+                anyhow::bail!(
+                    "reserved {currency} must be fully consumed: reserved {amount}, delta {delta}"
+                );
             }
         }
         for (instrument_id, amount) in &reservation.positions {
@@ -428,7 +479,7 @@ impl BacktestEngine {
         reservation: &SimulationAssetReservation,
         cash_deltas: &IndexMap<Currency, Decimal>,
     ) -> anyhow::Result<()> {
-        let cache = self.kernel.cache.borrow();
+        let cache = self.cache.borrow();
         let account = cache
             .account(&reservation.account_id)
             .ok_or_else(|| anyhow::anyhow!("account {} not found", reservation.account_id))?;
@@ -456,5 +507,57 @@ impl BacktestEngine {
             AccountBalance::from_total_and_locked(total, locked, *currency)?;
         }
         Ok(())
+    }
+}
+
+impl BacktestEngine {
+    /// Returns a callback-safe handle to this engine's atomic asset transaction state.
+    #[must_use]
+    pub fn asset_transaction_service(&self) -> AssetTransactionService {
+        AssetTransactionService::from_engine(self)
+    }
+
+    /// Reserves assets through a temporary transaction-service handle.
+    pub fn reserve_assets(
+        &mut self,
+        transaction_id: String,
+        account_id: AccountId,
+        strategy_id: StrategyId,
+        cash: IndexMap<Currency, Decimal>,
+        positions: IndexMap<InstrumentId, Decimal>,
+    ) -> anyhow::Result<SimulationAssetReservation> {
+        self.asset_transaction_service().reserve_assets(
+            transaction_id,
+            account_id,
+            strategy_id,
+            cash,
+            positions,
+        )
+    }
+
+    /// Releases assets through a temporary transaction-service handle.
+    pub fn release_asset_reservation(
+        &mut self,
+        transaction_id: &str,
+        reason: String,
+    ) -> anyhow::Result<SimulationAssetReservation> {
+        self.asset_transaction_service()
+            .release_asset_reservation(transaction_id, reason)
+    }
+
+    /// Commits assets through a temporary transaction-service handle.
+    pub fn commit_asset_reservation(
+        &mut self,
+        transaction_id: &str,
+        cash_deltas: &IndexMap<Currency, Decimal>,
+        position_deltas: &IndexMap<InstrumentId, Decimal>,
+        reason: String,
+    ) -> anyhow::Result<SimulationAssetReservation> {
+        self.asset_transaction_service().commit_asset_reservation(
+            transaction_id,
+            cash_deltas,
+            position_deltas,
+            reason,
+        )
     }
 }

@@ -13,6 +13,7 @@ from nautilus_trader import risk
 from nautilus_trader import trading
 
 __all__ = [
+    "BacktestAssetTransactionService",
     "BacktestDataConfig",
     "BacktestEngine",
     "BacktestEngineConfig",
@@ -365,7 +366,30 @@ class InterestRateRecord:
     def __new__(cls, location: str, time: str, value: float) -> InterestRateRecord: ...
 
 @typing.final
+class BacktestAssetTransactionService:
+    def reserve_assets(
+        self,
+        transaction_id: str,
+        account_id: model.AccountId,
+        strategy_id: model.StrategyId,
+        cash: typing.Mapping[model.Currency, decimal.Decimal],
+        positions: typing.Mapping[model.InstrumentId, decimal.Decimal],
+    ) -> dict[typing.Any, typing.Any]: ...
+    def commit_asset_reservation(
+        self,
+        transaction_id: str,
+        cash_delta: typing.Mapping[model.Currency, decimal.Decimal],
+        position_deltas: typing.Mapping[model.InstrumentId, decimal.Decimal],
+        reason: str,
+    ) -> dict[typing.Any, typing.Any]: ...
+    def release_asset_reservation(
+        self, transaction_id: str, reason: str
+    ) -> dict[typing.Any, typing.Any]: ...
+
+@typing.final
 class BacktestEngine:
+    @property
+    def asset_transactions(self) -> BacktestAssetTransactionService: ...
     @property
     def trader_id(self) -> model.TraderId: ...
     @property
