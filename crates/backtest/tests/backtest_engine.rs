@@ -1301,6 +1301,31 @@ fn test_callback_safe_service_commits_reserved_input_plus_free_cost(
             .net_position(&instrument.id()),
         Decimal::ONE
     );
+    service
+        .reserve_assets(
+            "costed-merge".to_string(),
+            account_id,
+            strategy_id,
+            IndexMap::new(),
+            [(instrument.id(), Decimal::ONE)].into_iter().collect(),
+        )
+        .unwrap();
+    service
+        .commit_asset_reservation(
+            "costed-merge",
+            &[(usdt, Decimal::new(5, 1))].into_iter().collect(),
+            &[(instrument.id(), -Decimal::ONE)].into_iter().collect(),
+            "complete set merge with cost".to_string(),
+        )
+        .unwrap();
+    assert_eq!(
+        engine
+            .kernel()
+            .portfolio
+            .borrow()
+            .net_position(&instrument.id()),
+        Decimal::ZERO
+    );
 }
 
 #[rstest]

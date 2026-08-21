@@ -453,9 +453,11 @@ impl AssetTransactionService {
             }
         }
         for (currency, delta) in cash_deltas {
-            if !reservation.cash.contains_key(currency) && *delta != expected_unit {
+            if !reservation.cash.contains_key(currency)
+                && (delta.is_sign_negative() || *delta > expected_unit)
+            {
                 anyhow::bail!(
-                    "output {currency} must equal reserved unit quantity {expected_unit}"
+                    "output {currency} must be between zero and reserved unit quantity {expected_unit}"
                 );
             }
         }
