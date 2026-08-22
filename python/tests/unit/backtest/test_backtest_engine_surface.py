@@ -164,8 +164,6 @@ def test_administrative_cleanup_terminalizes_without_latency_or_callbacks():
     order = engine.cache.order(probe.client_order_id)
     assert order.status == OrderStatus.ACCEPTED, order.events()
 
-    with pytest.raises(ValueError, match="timestamp"):
-        cleanup.terminalize_orders([probe.client_order_id], 1)
     with pytest.raises(ValueError, match="duplicate"):
         cleanup.terminalize_orders([probe.client_order_id, probe.client_order_id], 0)
     with pytest.raises(ValueError, match="not found"):
@@ -175,10 +173,10 @@ def test_administrative_cleanup_terminalizes_without_latency_or_callbacks():
         )
     assert engine.cache.order(probe.client_order_id).status == OrderStatus.ACCEPTED
 
-    cleanup.terminalize_orders([probe.client_order_id], 0)
+    cleanup.terminalize_orders([probe.client_order_id], 1)
     order = engine.cache.order(probe.client_order_id)
     assert order.status == OrderStatus.CANCELED
-    assert order.ts_last == 0
+    assert order.ts_last == 1
     assert probe.cancel_callbacks == 0
     assert engine.generate_fills_report().empty
     assert engine.generate_orders_report().iloc[-1]["status"] == "CANCELED"
@@ -186,7 +184,7 @@ def test_administrative_cleanup_terminalizes_without_latency_or_callbacks():
     assert balance.locked.as_decimal() == Decimal("0.000000")
 
     engine.end()
-    assert engine.cache.order(probe.client_order_id).ts_last == 0
+    assert engine.cache.order(probe.client_order_id).ts_last == 1
     engine.dispose()
 
 

@@ -64,9 +64,9 @@ impl AdministrativeCleanupService {
         if client_order_ids.is_empty() {
             anyhow::bail!("administrative cleanup requires at least one order");
         }
-        if self.clock.borrow().timestamp_ns() != occurred_at_ns {
+        if occurred_at_ns < self.clock.borrow().timestamp_ns() {
             anyhow::bail!(
-                "administrative cleanup timestamp {occurred_at_ns} does not match engine time {}",
+                "administrative cleanup timestamp {occurred_at_ns} precedes engine time {}",
                 self.clock.borrow().timestamp_ns()
             );
         }
