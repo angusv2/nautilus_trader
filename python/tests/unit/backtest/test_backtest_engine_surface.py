@@ -30,12 +30,15 @@ from strategies.backtest_surface import RoutedOrderProbeConfig
 from strategies.backtest_surface import StreamingWhipsaw
 from strategies.backtest_surface import StreamingWhipsawConfig
 
+from nautilus_trader.backtest import BacktestAdministrativeCleanupService
+from nautilus_trader.backtest import BacktestAssetTransactionService
 from nautilus_trader.backtest import BacktestEngine
 from nautilus_trader.backtest import BacktestEngineConfig
 from nautilus_trader.common import ImportableActorConfig
 from nautilus_trader.execution import BestPriceFillModel
 from nautilus_trader.execution import OneTickSlippageFillModel
 from nautilus_trader.execution import StaticLatencyModel
+from nautilus_trader.model import AccountId
 from nautilus_trader.model import AccountType
 from nautilus_trader.model import ActorId
 from nautilus_trader.model import AggregationSource
@@ -47,6 +50,7 @@ from nautilus_trader.model import BarType
 from nautilus_trader.model import BookAction
 from nautilus_trader.model import BookOrder
 from nautilus_trader.model import BookType
+from nautilus_trader.model import ClientOrderId
 from nautilus_trader.model import Currency
 from nautilus_trader.model import ExecAlgorithmId
 from nautilus_trader.model import FundingRateUpdate
@@ -68,6 +72,7 @@ from nautilus_trader.model import PriceType
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import QuoteTick
 from nautilus_trader.model import StrategyId
+from nautilus_trader.model import TimeInForce
 from nautilus_trader.model import TradeId
 from nautilus_trader.model import TradeTick
 from nautilus_trader.model import Venue
@@ -81,6 +86,8 @@ from nautilus_trader.trading import GridMarketMakerConfig
 from nautilus_trader.trading import ImportableControllerConfig
 from nautilus_trader.trading import ImportableExecAlgorithmConfig
 from nautilus_trader.trading import ImportableStrategyConfig
+from nautilus_trader.trading import Strategy
+from nautilus_trader.trading import StrategyConfig
 from tests.providers import TestInstrumentProvider
 from tests.unit.common.actor import ActorLifecycleController
 from tests.unit.common.actor import ControllerCreatedActor
@@ -93,6 +100,225 @@ from tests.unit.common.actor import TestControllerConfig
 
 USD = Currency.from_str("USD")
 USDT = Currency.from_str("USDT")
+ASSET_STRATEGY = StrategyId("ASSET-STRATEGY")
+
+
+class AdministrativeCleanupProbe(Strategy):
+    def __init__(self, instrument_id):
+        super().__init__(StrategyConfig(strategy_id=StrategyId("ADMIN-CLEANUP")))
+        self.instrument_id = instrument_id
+        self.client_order_id: ClientOrderId | None = None
+        self.cancel_callbacks = 0
+
+    def on_start(self):
+        order = self.order_factory.limit(
+            instrument_id=self.instrument_id,
+            order_side=OrderSide.BUY,
+            quantity=Quantity.from_str("10.00000"),
+            price=Price.from_str("1.00"),
+            time_in_force=TimeInForce.GTC,
+        )
+        self.client_order_id = order.client_order_id
+        self.submit_order(order)
+
+    def on_order_canceled(self, event):
+        self.cancel_callbacks += 1
+
+
+class AssetTransactionCallbackProbe(Strategy):
+    asset_transactions: BacktestAssetTransactionService
+    account_id: AccountId
+
+    def __init__(self):
+        super().__init__(StrategyConfig(strategy_id=StrategyId("ASSET-CALLBACK")))
+        self.reserved = None
+
+    def on_start(self):
+        self.reserved = self.asset_transactions.reserve_assets(
+            "callback-reservation",
+            self.account_id,
+            ASSET_STRATEGY,
+            {USDT: Decimal("1.000000")},
+            {},
+        )
+
+
+def test_administrative_cleanup_terminalizes_without_latency_or_callbacks():
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    instrument = TestInstrumentProvider.ethusdt_binance()
+    account_id = AccountId("BINANCE-001")
+    engine.add_venue(
+        venue=Venue("BINANCE"),
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.CASH,
+        starting_balances=[Money.from_str("10.000000 USDT")],
+        latency_model=StaticLatencyModel(cancel_latency_nanos=100),
+    )
+    engine.add_instrument(instrument)
+    probe = AdministrativeCleanupProbe(instrument.id)
+    engine.add_strategy(probe)
+    cleanup: BacktestAdministrativeCleanupService = engine.administrative_cleanup
+
+    engine.run(start=0, end=0, streaming=True)
+    assert probe.client_order_id is not None
+    order = engine.cache.order(probe.client_order_id)
+    assert order.status == OrderStatus.ACCEPTED, order.events()
+
+    with pytest.raises(ValueError, match="timestamp"):
+        cleanup.terminalize_orders([probe.client_order_id], 1)
+    with pytest.raises(ValueError, match="duplicate"):
+        cleanup.terminalize_orders([probe.client_order_id, probe.client_order_id], 0)
+    with pytest.raises(ValueError, match="not found"):
+        cleanup.terminalize_orders(
+            [probe.client_order_id, ClientOrderId("MISSING")],
+            0,
+        )
+    assert engine.cache.order(probe.client_order_id).status == OrderStatus.ACCEPTED
+
+    cleanup.terminalize_orders([probe.client_order_id], 0)
+    order = engine.cache.order(probe.client_order_id)
+    assert order.status == OrderStatus.CANCELED
+    assert order.ts_last == 0
+    assert probe.cancel_callbacks == 0
+    assert engine.generate_fills_report().empty
+    assert engine.generate_orders_report().iloc[-1]["status"] == "CANCELED"
+    balance = engine.cache.account(account_id).balance(USDT)
+    assert balance.locked.as_decimal() == Decimal("0.000000")
+
+    engine.end()
+    assert engine.cache.order(probe.client_order_id).ts_last == 0
+    engine.dispose()
+
+
+def test_asset_transaction_service_is_callback_safe():
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    account_id = AccountId("BINANCE-001")
+    engine.add_venue(
+        venue=Venue("BINANCE"),
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.CASH,
+        starting_balances=[Money.from_str("10.000000 USDT")],
+    )
+    probe = AssetTransactionCallbackProbe()
+    probe.asset_transactions = engine.asset_transactions
+    probe.account_id = account_id
+    engine.add_strategy(probe)
+    engine.run(start=0, end=0)
+    assert probe.reserved["state"] == "PENDING"
+    balance = engine.cache.account(account_id).balance(USDT)
+    assert balance.locked.as_decimal() == Decimal("1.000000")
+    probe.asset_transactions.release_asset_reservation(
+        "callback-reservation", "test cleanup",
+    )
+    engine.dispose()
+
+
+def test_atomic_asset_reservation_split_merge_is_visible_without_fills():
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    yes = TestInstrumentProvider.ethusdt_binance()
+    no = TestInstrumentProvider.btcusdt_binance()
+    account_id = AccountId("BINANCE-001")
+    engine.add_venue(
+        venue=Venue("BINANCE"),
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        starting_balances=[Money.from_str("10.000000 USDT")],
+        base_currency=USDT,
+    )
+    engine.add_instrument(yes)
+    engine.add_instrument(no)
+
+    reserved = engine.reserve_assets(
+        "split-1", account_id, ASSET_STRATEGY, {USDT: Decimal("1.000000")}, {},
+    )
+    balance = engine.cache.account(account_id).balance(USDT)
+    assert reserved["state"] == "PENDING"
+    assert balance.total.as_decimal() == Decimal("10.000000")
+    assert balance.locked.as_decimal() == Decimal("1.000000")
+    assert balance.free.as_decimal() == Decimal("9.000000")
+
+    committed = engine.commit_asset_reservation(
+        "split-1",
+        {USDT: Decimal("-1.000000")},
+        {yes.id: Decimal("1.00000"), no.id: Decimal("1.000000")},
+        "prediction_market_complete_set_split",
+    )
+    assert committed["state"] == "COMMITTED"
+    assert engine.portfolio.net_position(yes.id) == Decimal("1.00000")
+    assert engine.portfolio.net_position(no.id) == Decimal("1.000000")
+    assert engine.generate_orders_report().empty
+    assert engine.generate_fills_report().empty
+
+    engine.reserve_assets(
+        "merge-1",
+        account_id,
+        ASSET_STRATEGY,
+        {},
+        {yes.id: Decimal("1.00000"), no.id: Decimal("1.000000")},
+    )
+    engine.commit_asset_reservation(
+        "merge-1",
+        {USDT: Decimal("1.000000")},
+        {yes.id: Decimal("-1.00000"), no.id: Decimal("-1.000000")},
+        "prediction_market_complete_set_merge",
+    )
+    balance = engine.cache.account(account_id).balance(USDT)
+    assert balance.total.as_decimal() == Decimal("10.000000")
+    assert balance.locked.as_decimal() == Decimal("0.000000")
+    assert engine.portfolio.net_position(yes.id) == Decimal(0)
+    assert engine.portfolio.net_position(no.id) == Decimal(0)
+    engine.dispose()
+
+
+def test_asset_transaction_service_commits_reserved_input_plus_free_cost():
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    yes = TestInstrumentProvider.ethusdt_binance()
+    no = TestInstrumentProvider.btcusdt_binance()
+    account_id = AccountId("BINANCE-001")
+    engine.add_venue(
+        venue=Venue("BINANCE"),
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        starting_balances=[Money.from_str("10.000000 USDT")],
+        base_currency=USDT,
+    )
+    engine.add_instrument(yes)
+    engine.add_instrument(no)
+    service = engine.asset_transactions
+    service.reserve_assets(
+        "costed-split", account_id, ASSET_STRATEGY, {USDT: Decimal("1.000000")}, {},
+    )
+    committed = service.commit_asset_reservation(
+        "costed-split",
+        {USDT: Decimal("-2.000000")},
+        {yes.id: Decimal("1.00000"), no.id: Decimal("1.000000")},
+        "prediction_market_complete_set_split_with_cost",
+    )
+    assert committed["state"] == "COMMITTED"
+    balance = engine.cache.account(account_id).balance(USDT)
+    assert balance.total.as_decimal() == Decimal("8.000000")
+    assert balance.locked.as_decimal() == Decimal("0.000000")
+    engine.dispose()
+
+
+def test_atomic_asset_reservation_validation_and_release_are_idempotent():
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    account_id = AccountId("BINANCE-001")
+    engine.add_venue(
+        venue=Venue("BINANCE"), oms_type=OmsType.NETTING,
+        account_type=AccountType.CASH,
+        starting_balances=[Money.from_str("10.000000 USDT")],
+    )
+    with pytest.raises(ValueError, match="insufficient free"):
+        engine.reserve_assets("too-large", account_id, ASSET_STRATEGY, {USDT: Decimal("11.000000")}, {})
+    assert engine.cache.account(account_id).balance(USDT).free.as_decimal() == Decimal("10.000000")
+
+    first = engine.reserve_assets("release-1", account_id, ASSET_STRATEGY, {USDT: Decimal("1.000000")}, {})
+    assert engine.reserve_assets("release-1", account_id, ASSET_STRATEGY, {USDT: Decimal("1.000000")}, {}) == first
+    released = engine.release_asset_reservation("release-1", "canceled")
+    assert engine.release_asset_reservation("release-1", "ignored") == released
+    assert engine.cache.account(account_id).balance(USDT).free.as_decimal() == Decimal("10.000000")
+    engine.dispose()
 
 
 def test_native_grid_market_maker_requotes_from_python_surface():

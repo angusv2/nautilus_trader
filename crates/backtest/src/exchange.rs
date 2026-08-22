@@ -23,7 +23,7 @@ use std::{
 };
 
 use ahash::AHashMap;
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use nautilus_common::{
     cache::Cache,
     clients::ExecutionClient,
@@ -48,7 +48,7 @@ use nautilus_model::{
     },
     enums::{AccountType, AggressorSide, BookType, OmsType, OrderStatus, PositionAdjustmentType},
     events::{FundingSettlement, OrderEventAny, OrderUpdated, PositionAdjusted, PositionEvent},
-    identifiers::{AccountId, InstrumentId, Venue},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, Venue},
     instruments::{Instrument, InstrumentAny},
     orderbook::OrderBook,
     orders::{Order, OrderAny},
@@ -271,6 +271,21 @@ impl SimulatedExchange {
     /// Registers the execution client for the exchange.
     pub fn register_client(&mut self, client: Rc<dyn ExecutionClient>) {
         self.exec_client = Some(client);
+    }
+
+    /// Clears residual commands and matching state during exact-boundary runner cleanup.
+    pub fn prepare_administrative_order_cleanup(
+        &mut self,
+        client_order_ids: &IndexSet<ClientOrderId>,
+    ) {
+        self.message_queue.clear();
+        self.inflight_queue.clear();
+        self.inflight_counter.clear();
+        for matching_engine in self.matching_engines.values_mut() {
+            for client_order_id in client_order_ids {
+                matching_engine.remove_order_for_administrative_cleanup(*client_order_id);
+            }
+        }
     }
 
     /// Registers the spread quote endpoint used by the data engine.
@@ -666,6 +681,66 @@ impl SimulatedExchange {
                     .map_err(|e| AccountAdjustmentError::AccountStateGeneration(e.to_string()))?;
             }
         }
+        Ok(())
+    }
+
+    /// Atomically replaces account balances after validating all totals and locks.
+    pub(crate) fn apply_asset_balance_deltas(
+        &self,
+        account_id: AccountId,
+        total_deltas: &IndexMap<Currency, Decimal>,
+        locked_deltas: &IndexMap<Currency, Decimal>,
+        ts_event: UnixNanos,
+    ) -> anyhow::Result<()> {
+        let exec_client = self
+            .exec_client
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("venue has no execution client"))?;
+        let (balances, margins) = {
+            let cache = self.cache.borrow();
+            let account = cache
+                .account(&account_id)
+                .ok_or_else(|| anyhow::anyhow!("account {account_id} not found"))?;
+            let mut balances = account.balances().into_values().collect::<Vec<_>>();
+            for balance in &mut balances {
+                let total_delta = total_deltas
+                    .get(&balance.currency)
+                    .copied()
+                    .unwrap_or(Decimal::ZERO);
+                let locked_delta = locked_deltas
+                    .get(&balance.currency)
+                    .copied()
+                    .unwrap_or(Decimal::ZERO);
+                let total = balance
+                    .total
+                    .as_decimal()
+                    .checked_add(total_delta)
+                    .ok_or_else(|| anyhow::anyhow!("{} total overflow", balance.currency))?;
+                let locked = balance
+                    .locked
+                    .as_decimal()
+                    .checked_add(locked_delta)
+                    .ok_or_else(|| anyhow::anyhow!("{} locked overflow", balance.currency))?;
+                if total.is_sign_negative() || locked.is_sign_negative() || locked > total {
+                    anyhow::bail!(
+                        "invalid balance for {}: total={total}, locked={locked}",
+                        balance.currency
+                    );
+                }
+                *balance = AccountBalance::from_total_and_locked(total, locked, balance.currency)?;
+            }
+            for currency in total_deltas.keys().chain(locked_deltas.keys()) {
+                if !balances.iter().any(|balance| balance.currency == *currency) {
+                    anyhow::bail!("account {account_id} has no {currency} balance");
+                }
+            }
+            let margins = match &*account {
+                AccountAny::Margin(account) => account.margins.values().copied().collect(),
+                _ => Vec::new(),
+            };
+            (balances, margins)
+        };
+        exec_client.generate_account_state(balances, margins, true, ts_event, None)?;
         Ok(())
     }
 

@@ -1141,6 +1141,22 @@ impl OrderMatchingEngine {
         self.core.order_exists(client_order_id)
     }
 
+    /// Removes an order from matching state without emitting an execution event.
+    ///
+    /// This is reserved for runner-owned administrative cleanup after the logical backtest
+    /// window has closed. The caller must apply the corresponding terminal event to the cache.
+    pub fn remove_order_for_administrative_cleanup(
+        &mut self,
+        client_order_id: ClientOrderId,
+    ) -> bool {
+        if !self.core.order_exists(client_order_id) {
+            return false;
+        }
+        self.delete_core_order(client_order_id);
+        self.cached_filled_qty.swap_remove(&client_order_id);
+        true
+    }
+
     #[must_use]
     /// Returns the number of partial-fill counters tracked by the engine.
     pub fn cached_filled_qty_len(&self) -> usize {
@@ -2874,6 +2890,25 @@ impl OrderMatchingEngine {
             }
 
             let position = self.position_for_order_in_cache(&cache_borrow, order);
+
+            if order.is_sell() {
+                let held_raw = position
+                    .as_ref()
+                    .filter(|position| position.is_long())
+                    .map_or(0, |position| position.quantity.raw);
+                let reserved_raw =
+                    cache_borrow.position_reserved_raw(account_id, self.instrument.id());
+                if reserved_raw > 0 && order.quantity().raw > held_raw.saturating_sub(reserved_raw)
+                {
+                    break 'validate Some(
+                        format!(
+                            "Sell order {} exceeds unreserved position quantity",
+                            order.client_order_id()
+                        )
+                        .into(),
+                    );
+                }
+            }
 
             // Check not shorting an equity without a MARGIN account
             if order.order_side() == OrderSide::Sell

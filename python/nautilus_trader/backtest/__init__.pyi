@@ -13,6 +13,8 @@ from nautilus_trader import risk
 from nautilus_trader import trading
 
 __all__ = [
+    "BacktestAdministrativeCleanupService",
+    "BacktestAssetTransactionService",
     "BacktestDataConfig",
     "BacktestEngine",
     "BacktestEngineConfig",
@@ -365,7 +367,36 @@ class InterestRateRecord:
     def __new__(cls, location: str, time: str, value: float) -> InterestRateRecord: ...
 
 @typing.final
+class BacktestAdministrativeCleanupService:
+    def terminalize_orders(
+        self, client_order_ids: typing.Sequence[model.ClientOrderId], occurred_at_ns: int
+    ) -> None: ...
+
+@typing.final
+class BacktestAssetTransactionService:
+    def reserve_assets(
+        self,
+        transaction_id: str,
+        account_id: model.AccountId,
+        strategy_id: model.StrategyId,
+        cash: typing.Mapping[model.Currency, decimal.Decimal],
+        positions: typing.Mapping[model.InstrumentId, decimal.Decimal],
+    ) -> dict: ...
+    def commit_asset_reservation(
+        self,
+        transaction_id: str,
+        cash_delta: typing.Mapping[model.Currency, decimal.Decimal],
+        position_deltas: typing.Mapping[model.InstrumentId, decimal.Decimal],
+        reason: str,
+    ) -> dict: ...
+    def release_asset_reservation(self, transaction_id: str, reason: str) -> dict: ...
+
+@typing.final
 class BacktestEngine:
+    @property
+    def asset_transactions(self) -> BacktestAssetTransactionService: ...
+    @property
+    def administrative_cleanup(self) -> BacktestAdministrativeCleanupService: ...
     @property
     def trader_id(self) -> model.TraderId: ...
     @property
@@ -397,6 +428,22 @@ class BacktestEngine:
         sort: bool = True,
     ) -> None: ...
     def __new__(cls, config: BacktestEngineConfig) -> BacktestEngine: ...
+    def reserve_assets(
+        self,
+        transaction_id: str,
+        account_id: model.AccountId,
+        strategy_id: model.StrategyId,
+        cash: typing.Mapping[model.Currency, decimal.Decimal],
+        positions: typing.Mapping[model.InstrumentId, decimal.Decimal],
+    ) -> dict: ...
+    def commit_asset_reservation(
+        self,
+        transaction_id: str,
+        cash_delta: typing.Mapping[model.Currency, decimal.Decimal],
+        position_deltas: typing.Mapping[model.InstrumentId, decimal.Decimal],
+        reason: str,
+    ) -> dict: ...
+    def release_asset_reservation(self, transaction_id: str, reason: str) -> dict: ...
     def add_venue(
         self,
         venue: model.Venue,

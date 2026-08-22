@@ -86,7 +86,7 @@ use nautilus_model::{
     },
     orders::{Order, OrderAny, OrderError, OrderList},
     position::Position,
-    types::{Currency, Money, Price, Quantity},
+    types::{Currency, Money, Price, Quantity, quantity::QuantityRaw},
 };
 pub use position::CacheSnapshotRef;
 use position::PositionSnapshotFrame;
@@ -2188,6 +2188,7 @@ pub struct Cache {
     orders: AHashMap<ClientOrderId, SharedCell<OrderAny>>,
     order_lists: AHashMap<OrderListId, OrderList>,
     positions: AHashMap<PositionId, SharedCell<Position>>,
+    position_reservations: AHashMap<(AccountId, InstrumentId), QuantityRaw>,
     position_snapshots: AHashMap<PositionId, Vec<PositionSnapshotFrame>>,
     position_snapshot_revisions: AHashMap<PositionId, u64>,
     #[cfg(feature = "defi")]
@@ -2220,6 +2221,7 @@ impl Debug for Cache {
             .field("orders", &self.orders)
             .field("order_lists", &self.order_lists)
             .field("positions", &self.positions)
+            .field("position_reservations", &self.position_reservations)
             .field("position_snapshots", &self.position_snapshots)
             .finish()
     }
@@ -2274,6 +2276,7 @@ impl Cache {
             orders: AHashMap::new(),
             order_lists: AHashMap::new(),
             positions: AHashMap::new(),
+            position_reservations: AHashMap::new(),
             position_snapshots: AHashMap::new(),
             position_snapshot_revisions: AHashMap::new(),
             #[cfg(feature = "defi")]
@@ -2755,6 +2758,38 @@ impl Cache {
     #[must_use]
     pub const fn has_backing(&self) -> bool {
         self.database.is_some()
+    }
+
+    /// Returns the position quantity currently reserved for an account and instrument.
+    #[must_use]
+    pub fn position_reserved_raw(
+        &self,
+        account_id: AccountId,
+        instrument_id: InstrumentId,
+    ) -> QuantityRaw {
+        self.position_reservations
+            .get(&(account_id, instrument_id))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Replaces the position quantity reserved for an account and instrument.
+    ///
+    /// A zero quantity removes the reservation entry. This transient simulation state is not
+    /// persisted and is intentionally observed by native risk and matching-engine validation.
+    pub fn set_position_reserved_raw(
+        &mut self,
+        account_id: AccountId,
+        instrument_id: InstrumentId,
+        quantity: QuantityRaw,
+    ) {
+        if quantity == 0 {
+            self.position_reservations
+                .remove(&(account_id, instrument_id));
+        } else {
+            self.position_reservations
+                .insert((account_id, instrument_id), quantity);
+        }
     }
 
     /// Loads persisted actor state.
@@ -3912,6 +3947,7 @@ impl Cache {
         self.orders.clear();
         self.order_lists.clear();
         self.positions.clear();
+        self.position_reservations.clear();
         self.position_snapshots.clear();
         self.position_snapshot_revisions.clear();
         self.greeks.clear();

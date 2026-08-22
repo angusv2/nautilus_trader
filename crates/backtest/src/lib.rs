@@ -68,6 +68,7 @@
 )]
 
 pub mod accumulator;
+pub mod asset_transaction;
 pub mod config;
 pub mod data_client;
 pub mod data_iterator;
