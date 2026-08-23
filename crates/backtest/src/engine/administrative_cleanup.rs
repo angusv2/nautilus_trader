@@ -54,8 +54,8 @@ impl AdministrativeCleanupService {
     ///
     /// # Errors
     ///
-    /// Returns an error unless `client_order_ids` names every cached nonterminal order which has
-    /// reached native execution, or if the timestamp or any order transition is invalid.
+    /// Returns an error unless `client_order_ids` names every cached nonterminal order, or if the
+    /// timestamp or any order transition is invalid.
     pub fn terminalize_orders(
         &mut self,
         client_order_ids: &[ClientOrderId],
@@ -86,7 +86,7 @@ impl AdministrativeCleanupService {
             let native_open = cache
                 .orders(None, None, None, None, None)
                 .into_iter()
-                .filter(|order| !order.is_closed() && order.account_id().is_some())
+                .filter(|order| !order.is_closed())
                 .map(|order| order.client_order_id())
                 .collect::<indexmap::IndexSet<_>>();
             let mut orders = Vec::with_capacity(client_order_ids.len());
@@ -96,9 +96,6 @@ impl AdministrativeCleanupService {
                     .ok_or_else(|| anyhow::anyhow!("order {client_order_id} not found"))?;
                 if order.is_closed() {
                     anyhow::bail!("order {client_order_id} is already terminal");
-                }
-                if order.account_id().is_none() {
-                    anyhow::bail!("order {client_order_id} has not reached native execution");
                 }
                 orders.push(order.clone());
             }
@@ -198,6 +195,9 @@ mod tests {
         let id = order.client_order_id();
         let mut cache = service.cache.borrow_mut();
         cache.add_order(order.clone(), None, None, false).unwrap();
+        if status == OrderStatus::Initialized {
+            return id;
+        }
         cache
             .update_order(&TestOrderEventStubs::submitted(&order, account_id))
             .unwrap();
@@ -264,6 +264,7 @@ mod tests {
     fn terminalizes_every_native_nonterminal_status_atomically() {
         let mut service = service();
         let ids = [
+            seed_order(&service, "O-INITIALIZED", OrderStatus::Initialized),
             seed_order(&service, "O-SUBMITTED", OrderStatus::Submitted),
             seed_order(&service, "O-ACCEPTED", OrderStatus::Accepted),
             seed_order(&service, "O-PENDING-CANCEL", OrderStatus::PendingCancel),
@@ -282,7 +283,7 @@ mod tests {
             assert_eq!(order.ts_last(), UnixNanos::from(END_NS));
         }
         assert_eq!(
-            cache.order(&ids[4]).unwrap().filled_qty(),
+            cache.order(&ids[5]).unwrap().filled_qty(),
             Quantity::from("1.000")
         );
     }
